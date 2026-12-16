@@ -1006,6 +1006,7 @@ class CallService:
             'name': self._contact_name(number, saved, profile, records),
             # Whether the user saved anything for this number (a name, notes, or the setting).
             'saved': bool(entry),
+            'relationship': entry.get('relationship', ''),
             'notes': entry.get('notes', ''),
             'autoContext': bool(entry.get('autoContext')),
             'calls': len(records),

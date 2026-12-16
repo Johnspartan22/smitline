@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "defaultMode": "business",
+  "business": {
+    "name": "Newsome Property Services",
+    "description": "Property maintenance and lettings.",
+    "address": "12 High St",
+    "website": "https://example.com"
+  },
+  "greeting": "Thanks for calling Newsome Property Services",
+  "services": [
+    "Boiler servicing, from $90",
+    "Lettings and viewings"
+  ],
+  "faqs": [
+    {
+      "q": "Is there parking?",
+      "a": "Yes, two free spaces behind the office."
+    }
+  ],
+  "hours": {
+    "timeZone": "America/New_York",
+    "weekly": {
+      "mon": [
+        [
+          "09:00",
+          "17:00"
+        ]
+      ],
+      "tue": [
+        [
+          "09:00",
+          "17:00"
+        ]
+      ],
+      "wed": [
+        [
+          "09:00",
+          "17:00"
+        ]
+      ],
+      "thu": [
+        [
+          "09:00",
+          "17:00"
+        ]
+      ],
+      "fri": [
+        [
+          "09:00",
+          "17:00"
+        ]
+      ]
+    },
+    "closed": [
+      "2026-12-25"
+    ]
+  },
+  "afterHours": "message",
+  "mayAgreeTo": [],
+  "neverShare": [
+    "Tenants' addresses",
+    "Staff mobile numbers"
+  ],
+  "casual": {
+    "name": "Joe",
+    "numbers": [],
+    "callers": [],
+    "ownerPhone": true,
+    "maxMinutes": 30,
+    "notes": "Simon follows football."
+  }
+}

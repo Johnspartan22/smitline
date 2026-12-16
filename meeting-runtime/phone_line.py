@@ -32,6 +32,7 @@ from phone_prompts import (
     voicemail_disclosure,
 )
 from briefing import backend_background, contact_for, voice_input, voice_notes
+from answerwell import backend_background_for, opening_cue_for, voice_instructions_for
 from call_requests import (
     MAX_REQUESTS, TELL_MAX_WAIT, TELL_QUIET, ClaimWatch, RequestDesk, appends, pause_cue, told,
     tool_output,
@@ -485,8 +486,10 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
     relays_audio = True
 
     def __init__(self, line, ctx, *, api_key, twilio, from_number, token, inbound=False,
-                 recording=False, owner_phone=None):
+                 recording=False, owner_phone=None, plan=None):
         self.line = line
+        # An incoming call Answerwell answers (answerwell.plan_call): its mode and business.
+        self.plan = plan
         self.ctx = ctx
         self.brief = ctx.brief
         self.api_key = api_key
@@ -593,6 +596,8 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
         profile = self.ctx.profile()
         # The brief can name the person; otherwise the profile may know the number.
         contact = self.brief.contact or contact_for(profile, self.brief.to)
+        if contact is None and self.plan is not None:
+            contact = self.plan.get('contact')
         # Their name, in full, says who asked when they ask the agent something. The hello names
         # nobody but the owner: the name may be a business's (phone_prompts.GREETING).
         self.other_name = contact_name(contact)
@@ -613,18 +618,26 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
         seed = voice_input(notes)
         if resume_note:
             seed = resume_input(seed, self.ctx.transcript, resume_note)
+        background = backend_background(profile, contact, session, owner)
+        if self.plan is not None:
+            instructions = voice_instructions_for(
+                self.brief, self.plan, recording=self.recording, contact=contact,
+                has_notes=bool(notes), boundaries=(profile or {}).get('boundaries') or ())
+            background = backend_background_for(self.plan, background)
+        else:
+            instructions = voice_instructions(self.brief, inbound=self.inbound,
+                                              recording=self.recording, contact=contact,
+                                              has_notes=bool(notes),
+                                              boundaries=(profile or {}).get('boundaries') or (),
+                                              calling_owner=self.calling_owner, hold=hold)
         return session_config(
-            instructions=voice_instructions(self.brief, inbound=self.inbound,
-                                            recording=self.recording, contact=contact,
-                                            has_notes=bool(notes),
-                                            boundaries=(profile or {}).get('boundaries') or (),
-                                            calling_owner=self.calling_owner, hold=hold),
+            instructions=instructions,
             audio_format=PCMU8,
             voice=self.brief.voice or default_voice(owner_settings(self.ctx, env)),
             delegation=delegation_config(
                 self.brief, model=self.backend_model,
                 web_search=env.get('SMITLINE_PHONE_WEB_SEARCH') == '1', inbound=self.inbound,
-                background=backend_background(profile, contact, session, owner), hold=hold),
+                background=background, hold=hold),
             seed_input=seed,
             model=self.voice_model,
         )
@@ -1303,10 +1316,11 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
         await live.started.wait()
         if self.live is not live or self.asleep:
             return
-        await live.append('session.commentary.append',
-                          opening_cue(self.brief, inbound=self.inbound, name=self.greet_name,
-                                      recording=self.recording,
-                                      calling_owner=self.calling_owner, hold=self.can_hold()))
+        cue = (opening_cue_for(self.plan, recording=self.recording) if self.plan is not None else
+               opening_cue(self.brief, inbound=self.inbound, name=self.greet_name,
+                           recording=self.recording, calling_owner=self.calling_owner,
+                           hold=self.can_hold()))
+        await live.append('session.commentary.append', cue)
         self._note('opening_cue')
         await asyncio.Event().wait()
 
@@ -2222,16 +2236,18 @@ class PhoneLine:
         body = await self.twilio_factory(credentials('twilio')).get_call(sid)
         return provider_price_from(body)
 
-    async def start_inbound(self, ctx, *, call_sid, token):
+    async def start_inbound(self, ctx, *, call_sid, token, plan=None):
         openai = ctx.credentials('openai')
         twilio_creds = ctx.credentials('twilio')
         session = PhoneSession(
             self, ctx, api_key=openai['apiKey'], twilio=self.twilio_factory(twilio_creds),
             from_number=twilio_creds.get('twilioNumber') or twilio_creds['fromNumber'],
             token=token, inbound=True,
-            # Incoming calls are not recorded, so the greeting must not say they are.
-            recording=False,
-            owner_phone=owner_settings(ctx, self.environ()).get('SMITLINE_OWNER_PHONE'))
+            # Incoming calls are not recorded, so the greeting must not say they are; calls
+            # Answerwell answers are, when the owner records every call (SMITLINE_RECORD_CALLS=1).
+            recording=plan is not None and self._recording(ctx),
+            owner_phone=owner_settings(ctx, self.environ()).get('SMITLINE_OWNER_PHONE'),
+            plan=plan)
         session.call_sid = call_sid
         self.sessions[ctx.call_id] = session
         try:

@@ -15,8 +15,9 @@ from schema_validation import reject_secrets
 
 
 MAX_CONTACTS = 1000
-TEXT_LIMITS = {'name': 80, 'notes': 600}
-FIELDS = ('name', 'notes', 'autoContext')
+TEXT_LIMITS = {'name': 80, 'relationship': 60, 'notes': 600}
+# relationship ("landlord", "sister"): who they are to the owner; Answerwell greets with it.
+FIELDS = ('name', 'relationship', 'notes', 'autoContext')
 
 
 class ContactsUnreadable(ValueError):
@@ -69,16 +70,18 @@ class ContactBook:
                                             ensure_ascii=False, indent=2))
 
     def update(self, number, changes, *, now=None):
-        """Set name, notes, or autoContext for a number; '' or false clears. Returns the entry."""
+        """Set name, relationship, notes, or autoContext for a number; '' or false clears.
+        Returns the entry."""
         number = normalize_phone(number, 'number')
         if not isinstance(changes, dict) or not changes:
-            raise ValueError('a contact update sets name, notes, autoContext, or several of them')
+            raise ValueError('a contact update sets name, relationship, notes, autoContext, or '
+                             'several of them')
         unknown = set(changes) - set(FIELDS)
         if unknown:
             raise ValueError('unknown contact fields: ' + ', '.join(sorted(unknown)))
         reject_secrets(changes, 'contact')
         values = {}
-        for key in ('name', 'notes'):
+        for key in ('name', 'relationship', 'notes'):
             if key in changes:
                 values[key] = _text(changes[key], key)
         if 'autoContext' in changes:

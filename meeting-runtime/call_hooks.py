@@ -292,6 +292,12 @@ class DefaultCallHooks:
             self._contact_books[owner] = ContactBook(self._owner_file(owner, 'contacts.json'))
         return self._contact_books[owner]
 
+    def answerwell_profile(self, owner):
+        """The owner's Answerwell profile (answerwell.json next to profile.json), or None: their
+        incoming calls are then answered as before, by taking a message."""
+        from answerwell import load_profile
+        return load_profile(self._owner_file(owner, 'answerwell.json'))
+
     def do_not_call_list(self, owner):
         from call_policy import DoNotCallList
         if owner not in self._do_not_call_lists:

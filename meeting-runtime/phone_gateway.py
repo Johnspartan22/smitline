@@ -11,6 +11,7 @@ present the per-call token that was placed in the TwiML when the call was create
 import asyncio
 import json
 import secrets
+from datetime import datetime, timezone
 
 from aiohttp import WSMsgType, web
 
@@ -20,6 +21,7 @@ from call_service import CallError
 from call_store import CallNotFound
 from live_sip import incoming_call, verify_webhook
 from phone_line import inbound_brief
+from answerwell import ProfileUnreadable, answer_brief, plan_call
 from twilio_client import signing_keys, stream_twiml, valid_signature
 
 
@@ -150,6 +152,32 @@ def create_gateway_app(line, service, *, current_url, owner=LOCAL_OWNER):
             return None
         return owner
 
+    def answerwell_plan(called_owner, called, caller, settings):
+        """How Answerwell answers this call (answerwell.plan_call), or None without a profile."""
+        getter = getattr(service.hooks, 'answerwell_profile', None)
+        profile = getter(called_owner) if getter is not None else None
+        if not profile:
+            return None
+        now_of = getattr(service.hooks, 'now', None)
+        now = now_of() if callable(now_of) else datetime.now(timezone.utc)
+        plan = plan_call(profile, called=called, caller=caller,
+                         owner_phone=settings.get('SMITLINE_OWNER_PHONE'),
+                         owner_name=settings.get('SMITLINE_OWNER_NAME'), now=now)
+        plan['contact'] = saved_contact(called_owner, caller)
+        return plan
+
+    def saved_contact(called_owner, caller):
+        """The caller as the owner saved them on the Contacts page: name and relationship. Notes
+        there are only for the owner, so calls never read them."""
+        try:
+            number = normalize_phone(caller or '')
+            entry = service._contact_book(called_owner).get(number) or {}
+        except Exception:
+            return None
+        if not entry.get('name'):
+            return None
+        return {key: entry[key] for key in ('name', 'relationship') if entry.get(key)}
+
     async def inbound(request):
         try:
             called = normalize_phone((await request.post()).get('To') or '', 'To')
@@ -164,15 +192,25 @@ def create_gateway_app(line, service, *, current_url, owner=LOCAL_OWNER):
             return web.Response(text=BUSY, content_type=XML)
         caller = params.get('From') or ''
         call_sid = params.get('CallSid') or ''
+        settings = owner_settings(service.hooks, called_owner)
         try:
-            brief = inbound_brief(owner_settings(service.hooks, called_owner), caller)
+            plan = answerwell_plan(called_owner, called, caller, settings)
+        except ProfileUnreadable as error:
+            # A broken profile is not guessed around: the call is still answered, as a message.
+            print(f'Answerwell profile ignored: {error}', flush=True)
+            plan = None
+        try:
+            brief = (answer_brief(plan, caller, webhook_url=settings.get('SMITLINE_NOTIFY_WEBHOOK'),
+                                  own_number=(settings.get('TWILIO_FROM_NUMBER')
+                                              or settings.get('SMITLINE_CALLER_ID')))
+                     if plan is not None else inbound_brief(settings, caller))
         except ValueError:
             return web.Response(text=REJECT, content_type=XML)
         token = secrets.token_urlsafe(24)
         try:
             record = await service.create_inbound(
                 brief, called_owner,
-                lambda ctx: line.start_inbound(ctx, call_sid=call_sid, token=token))
+                lambda ctx: line.start_inbound(ctx, call_sid=call_sid, token=token, plan=plan))
         except CallError:
             # The owner's hooks refused the call (no credit, say): turn it away.
             return web.Response(text=REJECT, content_type=XML)

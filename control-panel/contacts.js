@@ -102,6 +102,7 @@ function renderContact(contact) {
   $('contact-meta').textContent = [formatPhone(contact.number), callCount(contact.calls),
     contact.lastCallAt ? `last ${day(contact.lastCallAt)}` : ''].filter(Boolean).join(' · ');
   $('contact-name').value = contact.name || '';
+  $('contact-relationship').value = contact.relationship || '';
   $('contact-notes').value = contact.notes || '';
   $('contact-auto').checked = Boolean(contact.autoContext);
   $('form-note').textContent = '';
@@ -180,7 +181,7 @@ $('contact-form').addEventListener('submit', async (event) => {
   try {
     const contact = await api(`/api/contacts/${encodeURIComponent(number)}`, {
       method: 'PATCH',
-      body: JSON.stringify({ name: $('contact-name').value.trim(), notes: $('contact-notes').value.trim(), autoContext: $('contact-auto').checked }),
+      body: JSON.stringify({ name: $('contact-name').value.trim(), relationship: $('contact-relationship').value.trim(), notes: $('contact-notes').value.trim(), autoContext: $('contact-auto').checked }),
     });
     state.contact = contact;
     renderContact(contact);
