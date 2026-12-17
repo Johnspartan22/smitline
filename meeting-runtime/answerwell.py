@@ -17,13 +17,17 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from briefing import _text, _text_list
+from booking import slot_words, validate_booking
 from business_hours import hours_words, is_open, next_open, validate_hours, when_words
 from call_brief import CallBrief, normalize_phone, validate_webhook_url
 from phone_prompts import brief_block
 
 PROFILE_VERSION = 1
 PROFILE_FIELDS = ('version', 'defaultMode', 'business', 'greeting', 'services', 'faqs', 'hours',
-                  'afterHours', 'mayAgreeTo', 'neverShare', 'staff', 'summaries', 'casual')
+                  'afterHours', 'mayAgreeTo', 'neverShare', 'staff', 'summaries', 'booking',
+                  'payments', 'casual')
+PAYMENT_LINK_FIELDS = ('name', 'url', 'description')
+MAX_PAYMENT_LINKS = 10
 STAFF_FIELDS = ('name', 'role', 'phone', 'handles', 'duringHoursOnly')
 SUMMARY_FIELDS = ('sms', 'email', 'modes')
 MAX_STAFF = 20
@@ -32,8 +36,9 @@ EMAIL = re.compile(r'^[^@\s<>,;]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}$')
 BUSINESS_FIELDS = ('name', 'description', 'address', 'website', 'phone')
 CASUAL_FIELDS = ('name', 'numbers', 'callers', 'ownerPhone', 'maxMinutes', 'notes')
 MODES = ('business', 'casual')
-# Phase 1 only takes messages after hours; booking and on-call transfers come with phases 2 and 3.
-AFTER_HOURS = ('message',)
+# After hours: take messages only, or also book appointments. On-call staff (duringHoursOnly:
+# false) can be put through either way.
+AFTER_HOURS = ('message', 'book')
 MAX_FAQS = 50
 MAX_FAQ_CHARS = 12000
 MAX_NUMBERS = 20
@@ -102,6 +107,30 @@ def _staff(value):
     return staff
 
 
+def _payments(value):
+    """Payment links the receptionist may text to a caller: never card details by voice."""
+    value = value or {}
+    if not isinstance(value, dict) or set(value) - {'links'}:
+        raise ValueError('payments is {"links": [...]}')
+    links = value.get('links') or []
+    if not isinstance(links, list) or len(links) > MAX_PAYMENT_LINKS:
+        raise ValueError(f'payments.links must be a list of at most {MAX_PAYMENT_LINKS} links')
+    checked, names = [], set()
+    for item in links:
+        if not isinstance(item, dict) or set(item) - set(PAYMENT_LINK_FIELDS):
+            raise ValueError('each payment link is {"name", "url", "description"}')
+        name = _text(item.get('name'), 'payments.links.name', 80, required=True)
+        if name.casefold() in names:
+            raise ValueError(f'payment link {name} is listed twice')
+        names.add(name.casefold())
+        url = _text(item.get('url'), 'payments.links.url', 500, required=True)
+        if not url.startswith('https://') or ' ' in url:
+            raise ValueError('payments.links.url must be an https link')
+        checked.append({'name': name, 'url': url,
+                        'description': _text(item.get('description'), 'payments.links.description', 200)})
+    return {'links': checked}
+
+
 def _summaries(value):
     """Who gets a summary after each call: sms numbers, email addresses, and for which modes."""
     value = value or {}
@@ -168,13 +197,20 @@ def validate_profile(data):
         profile['hours'] = validate_hours(data['hours'])
     after_hours = data.get('afterHours', 'message')
     if after_hours not in AFTER_HOURS:
-        raise ValueError('afterHours must be message (booking and on-call transfers come later)')
+        raise ValueError('afterHours must be message or book')
     profile['afterHours'] = after_hours
     profile['mayAgreeTo'] = _text_list(data.get('mayAgreeTo'), 'mayAgreeTo', 20, 300)
     profile['neverShare'] = _text_list(data.get('neverShare'), 'neverShare', 20, 300)
 
     profile['staff'] = _staff(data.get('staff'))
     profile['summaries'] = _summaries(data.get('summaries'))
+    if data.get('booking') is not None:
+        if not profile.get('hours'):
+            raise ValueError('booking needs hours: appointments are offered within them')
+        profile['booking'] = validate_booking(data['booking'], _text)
+    elif after_hours == 'book':
+        raise ValueError('afterHours book needs booking settings')
+    profile['payments'] = _payments(data.get('payments'))
 
     casual = data.get('casual') or {}
     if not isinstance(casual, dict):
@@ -235,6 +271,13 @@ def choose_mode(profile, *, called, caller, owner_phone=None):
     return profile.get('defaultMode', 'business')
 
 
+def _number_or_none(value):
+    try:
+        return normalize_phone(value or '')
+    except ValueError:
+        return None
+
+
 def plan_call(profile, *, called, caller, owner_phone, owner_name, now):
     """What the line needs to answer this call: the mode, whether the business is open and when
     it opens next, and whether the owner (owner_phone, owner_name: the owner's settings) is the
@@ -248,6 +291,7 @@ def plan_call(profile, *, called, caller, owner_phone, owner_name, now):
         'open': open_now,
         'opens': None if open_now else when_words(next_open(hours, now), now),
         'callerIsOwner': _same(caller, owner_phone),
+        'callerNumber': _number_or_none(caller),
         'ownerName': owner_name or 'the owner',
     }
 
@@ -366,10 +410,9 @@ def receptionist_instructions(brief, plan, *, recording=False, contact=None, has
          'name, number, and any dates back to them to confirm.'),
         transfer_rules(plan),
         ('Do not book, cancel, quote, or promise anything that is not listed under "You may agree '
-         f'to"; say you will pass it on to the team at {business}.'),
-        ('Payments: never ask for, repeat, or note card numbers, security codes, or bank details. '
-         'If the caller starts reading them out, stop them politely, and say the business will '
-         'send a secure payment link; note that in the message.'),
+         f'to" or covered below; say you will pass it on to the team at {business}.'),
+        booking_rules(plan),
+        payment_rules(plan),
         ('Emergencies: if the caller describes a medical, fire, or safety emergency, tell them to '
          'hang up and call 911 or their local emergency number now, then end the call.'),
         ('How to talk: warm, polite, and efficient, like a good front desk. Keep turns short, one '
@@ -652,6 +695,15 @@ def summary_facts(record, profile):
         handled = f"Tried {transfer['to']}, no answer."
     else:
         handled = ''
+    done = []
+    for item in line.get('appointments') or ():
+        try:
+            when = slot_words(datetime.fromisoformat(item['start']))
+        except (KeyError, ValueError):
+            continue
+        action = {'moved': 'Moved', 'canceled': 'Canceled'}.get(item.get('action'), 'Booked')
+        done.append(f"{action} {item.get('type') or 'appointment'}, {when}.")
+    handled = ' '.join(part for part in [handled] + done if part)
     actions = [redact(item if isinstance(item, str) else (item or {}).get('text', ''))
                for item in result.get('actionItems') or ()]
     return {
@@ -709,3 +761,102 @@ def wants_summary(record, profile):
     summaries = profile.get('summaries') or {}
     return bool(mode) and mode in summaries.get('modes', ()) and bool(
         summaries.get('sms') or summaries.get('email'))
+
+
+# Booking and payments (phase 3) ----------------------------------------------------------
+
+def can_book(plan):
+    """Business mode with booking set up and a calendar to book in, while open (or after hours
+    when afterHours is book)."""
+    profile = plan['profile']
+    return (plan['mode'] == 'business' and bool(profile.get('booking'))
+            and plan.get('calendar') is not None
+            and (plan['open'] or profile.get('afterHours') == 'book'))
+
+
+def can_send_links(plan):
+    return (plan['mode'] == 'business' and bool(plan['profile'].get('payments', {}).get('links'))
+            and bool(plan.get('callerNumber')) and plan.get('texter') is not None)
+
+
+def booking_rules(plan):
+    if not can_book(plan):
+        if plan['mode'] == 'business' and plan['profile'].get('booking'):
+            return ('Appointments: you cannot book right now. Take a message with when they would '
+                    'like to come in, and say someone will get back to them.')
+        return ''
+    kinds = '\n'.join(f"- {item['name']} ({item['minutes']} minutes)"
+                      + (f": {item['description']}" if item['description'] else '')
+                      for item in plan['profile']['booking']['types'])
+    own = ('They can also hear, move, or cancel their own upcoming appointments, the ones booked '
+           'from the number they are calling from.' if plan.get('callerNumber') else
+           'Their number is withheld, so they cannot move or cancel appointments on this call: '
+           'take a message for that.')
+    return ('Appointments: you can book these for the caller:\n' + kinds + '\n'
+            'Ask your backend for free times and offer two or three. Before booking, repeat the '
+            "day, date, time, and the caller's name back and get a clear yes; then ask your "
+            'backend to book it. Never say it is booked until the backend confirms. ' + own)
+
+
+def payment_rules(plan):
+    base = ('Payments: never ask for, repeat, or note card numbers, security codes, or bank '
+            'details. If the caller starts reading them out, stop them politely.')
+    if can_send_links(plan):
+        names = ', '.join(link['name'] for link in plan['profile']['payments']['links'])
+        return (base + f' To pay, you can text them a secure payment link ({names}): ask your '
+                'backend to send it, and tell them it is on its way to the phone they are calling '
+                'from.')
+    return base + ' Say the business will send a secure payment link, and note that in the message.'
+
+
+def _function(name, description, properties, required):
+    return {'type': 'function', 'name': name, 'description': description,
+            'parameters': {'type': 'object', 'properties': properties, 'required': required,
+                           'additionalProperties': False},
+            'strict': True}
+
+
+def desk_tools(plan):
+    """The backend's booking and payment tools for this call."""
+    tools = []
+    if can_book(plan):
+        kinds = [item['name'] for item in plan['profile']['booking']['types']]
+        kind = {'type': 'string', 'enum': kinds}
+        tools.append(_function(
+            'find_slots', 'Free start times for an appointment type, from the first allowed day, '
+            'or only on `date` (YYYY-MM-DD in the business time zone; empty for any day).',
+            {'type': kind, 'date': {'type': 'string'}}, ['type', 'date']))
+        tools.append(_function(
+            'book_appointment', 'Book an appointment the caller agreed to, at a start time '
+            'find_slots gave.',
+            {'type': kind, 'start': {'type': 'string'}, 'name': {'type': 'string'},
+             'notes': {'type': 'string'}}, ['type', 'start', 'name', 'notes']))
+        if plan.get('callerNumber'):
+            tools.append(_function(
+                'my_appointments', "The caller's upcoming appointments, booked from the number "
+                'they are calling from.', {}, []))
+            tools.append(_function(
+                'move_appointment', 'Move one of the caller\'s appointments (its ref from '
+                'my_appointments) to a new start time.',
+                {'ref': {'type': 'string'}, 'start': {'type': 'string'}}, ['ref', 'start']))
+            tools.append(_function(
+                'cancel_appointment', "Cancel one of the caller's appointments (its ref from "
+                'my_appointments), once they have confirmed.',
+                {'ref': {'type': 'string'}}, ['ref']))
+    if can_send_links(plan):
+        names = [link['name'] for link in plan['profile']['payments']['links']]
+        tools.append(_function(
+            'send_payment_link', 'Text the caller a secure payment link.',
+            {'link': {'type': 'string', 'enum': names}}, ['link']))
+    return tools
+
+
+def desk_backend_instructions(plan):
+    if not desk_tools(plan):
+        return ''
+    return ('Appointments and payments: use find_slots for free times and book_appointment only '
+            'after the caller agreed to a time the voice assistant read back. Use start times '
+            'exactly as find_slots gives them. To move or cancel, call my_appointments first and '
+            'use its refs: never anyone else\'s appointments. Pass on to the voice assistant what '
+            'each tool answers, in words it can say. Never take card details: send_payment_link '
+            'texts a link instead.')

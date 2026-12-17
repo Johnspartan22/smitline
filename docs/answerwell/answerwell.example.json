@@ -88,6 +88,32 @@
       "business"
     ]
   },
+  "booking": {
+    "calendarId": "primary",
+    "types": [
+      {
+        "name": "Viewing",
+        "minutes": 30
+      },
+      {
+        "name": "Boiler service",
+        "minutes": 60,
+        "description": "Annual service and safety check"
+      }
+    ],
+    "bufferMinutes": 10,
+    "daysAhead": 14,
+    "minNoticeHours": 2
+  },
+  "payments": {
+    "links": [
+      {
+        "name": "Boiler service deposit",
+        "url": "https://buy.stripe.com/your-link",
+        "description": "$30 deposit"
+      }
+    ]
+  },
   "casual": {
     "name": "Joe",
     "numbers": [],

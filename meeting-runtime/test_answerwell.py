@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -16,7 +17,9 @@ from answerwell import (ProfileUnreadable, answer_brief, casual_instructions, ch
                         disclosure_greeting, load_profile, opening_cue_for, plan_call,
                         reachable_staff, receptionist_instructions, redact, summary_email,
                         summary_sms, transfer_tool, transfer_whisper, validate_profile,
-                        wants_summary)
+                        wants_summary, can_book, can_send_links, desk_tools)
+from answerwell_desk import ReceptionDesk
+from booking import GoogleCalendar, free_slots, slot_words
 from business_hours import hours_words, is_open, next_open, validate_hours, when_words
 from contacts import ContactBook
 from phone_gateway import create_gateway_app
@@ -48,6 +51,11 @@ PROFILE = {
               {'name': 'Ana Ruiz', 'role': 'on-call engineer', 'phone': ANA,
                'handles': 'urgent repairs: no heat, leaks, no power', 'duringHoursOnly': False}],
     'summaries': {'sms': [SIMON], 'email': ['office@example.com']},
+    'booking': {'types': [{'name': 'Viewing', 'minutes': 30},
+                          {'name': 'Boiler service', 'minutes': 60}],
+                'bufferMinutes': 10, 'daysAhead': 14, 'minNoticeHours': 2},
+    'payments': {'links': [{'name': 'Boiler service deposit',
+                            'url': 'https://buy.stripe.com/test_deposit'}]},
     'casual': {'numbers': [JOE_LINE], 'notes': 'Simon follows football.'},
 }
 
@@ -62,11 +70,45 @@ JON_CONTACT = {'name': 'Jon Doe', 'relationship': 'landlord',
                'notes': "Simon's landlord. Put through to Simon during hours."}
 
 
-def plan(caller=JON, called=BUSINESS_LINE, now=OPEN, contact=JON_CONTACT, profile=None):
+class FakeCalendar:
+    """A calendar in memory: busy periods, and bookings with the number they were made from."""
+
+    def __init__(self, busy=()):
+        self.busy_periods = list(busy)
+        self.events = {}
+        self.calls = []
+
+    async def busy(self, start, end):
+        return list(self.busy_periods) + [(e['start'], e['end']) for e in self.events.values()]
+
+    async def book(self, *, start, end, title, description, phone, call_id):
+        event_id = f'ev{len(self.events) + 1}'
+        self.events[event_id] = {'id': event_id, 'start': start, 'end': end, 'title': title,
+                                 'description': description, 'phone': phone}
+        return {'id': event_id}
+
+    async def bookings_for(self, phone, after):
+        return [dict(e) for e in self.events.values() if e['phone'] == phone and e['start'] > after]
+
+    async def move(self, event_id, *, start, end):
+        self.events[event_id].update(start=start, end=end)
+
+    async def cancel(self, event_id):
+        del self.events[event_id]
+
+
+def plan(caller=JON, called=BUSINESS_LINE, now=OPEN, contact=JON_CONTACT, profile=None,
+         calendar=None, texts=None):
     checked = validate_profile(profile or PROFILE)
     result = plan_call(checked, called=called, caller=caller, owner_phone=SIMON,
                        owner_name='Simon', now=now)
     result['contact'] = contact
+    result['clock'] = lambda: now
+    result['calendar'] = calendar
+    if texts is not None:
+        async def texter(to, body):
+            texts.append((to, body))
+        result['texter'] = texter
     return result
 
 
@@ -115,14 +157,16 @@ class BusinessHoursTests(unittest.TestCase):
 
 class ProfileTests(unittest.TestCase):
     def test_profile_fails_closed(self):
-        for bad in (dict(PROFILE, payments=[]),
+        for bad in (dict(PROFILE, coupons=[]),
+                    dict(PROFILE, booking={'types': []}),
+                    dict(PROFILE, payments={'links': [{'name': 'x', 'url': 'http://pay.example'}]}),
                     dict(PROFILE, staff=[{'name': 'Simon'}]),  # no phone
                     dict(PROFILE, staff=[{'name': 'Simon', 'phone': SIMON, 'pager': '1'}]),
                     dict(PROFILE, staff=[{'name': 'Simon', 'phone': SIMON}, {'name': 'simon', 'phone': JON}]),
                     dict(PROFILE, summaries={'email': ['not an address']}),
                     dict(PROFILE, summaries={'fax': ['+15555550111']}),
                     dict(PROFILE, defaultMode='robot'),
-                    dict(PROFILE, afterHours='book'),
+                    dict({k: v for k, v in PROFILE.items() if k != 'booking'}, afterHours='book'),
                     dict(PROFILE, business={'name': 'X', 'ceo': 'Y'}),
                     dict(PROFILE, faqs=[{'question': 'x', 'answer': 'y'}]),
                     dict(PROFILE, casual={'numbers': ['not a number']}),
@@ -347,6 +391,149 @@ class SummaryTests(unittest.TestCase):
         self.assertFalse(wants_summary(finished_call(), quiet))
 
 
+def at(text):
+    """A New York wall-clock time as an aware datetime."""
+    return datetime.fromisoformat(text).replace(tzinfo=ZoneInfo('America/New_York'))
+
+
+class BookingTests(unittest.IsolatedAsyncioTestCase):
+    def test_free_slots_skip_busy_times_and_short_notice(self):
+        profile = validate_profile(PROFILE)
+        kind = profile['booking']['types'][0]
+        busy = [(at('2026-09-30T16:00'), at('2026-09-30T17:00'))]
+        slots = free_slots(profile['hours'], profile['booking'], kind, busy, OPEN)
+        # 2 PM Wednesday plus 2 hours' notice is 4 PM, busy till 5: Thursday it is, two a day.
+        self.assertEqual(slots, [at('2026-10-01T09:00'), at('2026-10-01T11:00'),
+                                 at('2026-10-02T09:00')])
+        self.assertEqual(slot_words(slots[0]), 'Thursday, October 1 at 9 AM')
+        # The buffer keeps a slot off the end of another appointment.
+        busy = [(at('2026-10-01T09:00'), at('2026-10-01T09:30'))]
+        thursday = free_slots(profile['hours'], profile['booking'], kind, busy, OPEN,
+                              day=at('2026-10-01T00:00').date())
+        self.assertEqual(thursday[0], at('2026-10-01T09:45'))
+        # No times on a closed day.
+        self.assertEqual(free_slots(profile['hours'], profile['booking'], kind, [], OPEN,
+                                    day=at('2026-10-03T00:00').date()), [])
+
+    async def test_jon_books_a_viewing(self):
+        calendar = FakeCalendar()
+        desk = ReceptionDesk(plan(calendar=calendar), call_id='call-1')
+        found = await desk.handle('find_slots', {'type': 'Viewing', 'date': ''})
+        self.assertEqual(found['slots'][0]['say'], 'Wednesday, September 30 at 4 PM')
+        start = found['slots'][0]['start']
+        booked = await desk.handle('book_appointment', {'type': 'viewing', 'start': start,
+                                                        'name': 'Jon Doe', 'notes': 'Flat 2'})
+        self.assertEqual(booked, {'ok': True, 'booked': 'Viewing on Wednesday, September 30 at 4 PM'})
+        event = calendar.events['ev1']
+        self.assertEqual((event['title'], event['phone']), ('Viewing: Jon Doe', JON))
+        self.assertIn('Notes: Flat 2', event['description'])
+        # The same time again is taken now; times outside hours are refused.
+        again = await desk.handle('book_appointment', {'type': 'Viewing', 'start': start,
+                                                       'name': 'Someone', 'notes': ''})
+        self.assertFalse(again['ok'])
+        late = await desk.handle('book_appointment', {'type': 'Viewing',
+                                                      'start': '2026-10-01T18:00', 'name': 'X',
+                                                      'notes': ''})
+        self.assertFalse(late['ok'])
+        self.assertEqual(desk.booked[0]['action'], 'booked')
+
+    async def test_callers_only_reach_their_own_appointments(self):
+        calendar = FakeCalendar()
+        await calendar.book(start=at('2026-10-01T10:00'), end=at('2026-10-01T10:30'),
+                            title='Viewing: Jon Doe', description='', phone=JON, call_id='c0')
+        await calendar.book(start=at('2026-10-01T13:00'), end=at('2026-10-01T13:30'),
+                            title='Viewing: Someone else', description='', phone=STRANGER,
+                            call_id='c0')
+        desk = ReceptionDesk(plan(calendar=calendar), call_id='call-2')
+        # Without my_appointments first, no ref works, not even a real event id.
+        self.assertFalse((await desk.handle('cancel_appointment', {'ref': 'ev2'}))['ok'])
+        mine = await desk.handle('my_appointments', {})
+        self.assertEqual(mine['appointments'], [
+            {'ref': 'A1', 'what': 'Viewing: Jon Doe', 'when': 'Thursday, October 1 at 10 AM'}])
+        moved = await desk.handle('move_appointment', {'ref': 'A1', 'start': '2026-10-01T10:15'})
+        self.assertEqual(moved, {'ok': True, 'moved': 'Viewing: Jon Doe to Thursday, October 1 at 10:15 AM'})
+        canceled = await desk.handle('cancel_appointment', {'ref': 'a1'})
+        self.assertTrue(canceled['ok'])
+        self.assertEqual(list(calendar.events), ['ev2'])  # the other caller's is untouched
+        # A withheld number cannot look up or change anything.
+        withheld = ReceptionDesk(plan(caller='anonymous', contact=None, calendar=calendar),
+                                 call_id='call-3')
+        self.assertFalse((await withheld.handle('my_appointments', {}))['ok'])
+        self.assertNotIn('my_appointments',
+                         [t['name'] for t in desk_tools(plan(caller='anonymous', contact=None,
+                                                             calendar=calendar))])
+
+    async def test_no_booking_after_hours_unless_the_profile_says_so(self):
+        closed = plan(now=CLOSED, calendar=FakeCalendar())
+        self.assertFalse(can_book(closed))
+        self.assertEqual(desk_tools(closed), [])
+        result = await ReceptionDesk(closed, call_id='c').handle('find_slots', {'type': 'Viewing', 'date': ''})
+        self.assertFalse(result['ok'])
+        self.assertIn('you cannot book right now', receptionist_instructions(
+            answer_brief(closed, JON), closed))
+        books = plan(now=CLOSED, calendar=FakeCalendar(), profile=dict(PROFILE, afterHours='book'))
+        self.assertTrue(can_book(books))
+        # No calendar connected: no booking, just messages.
+        self.assertFalse(can_book(plan(calendar=None)))
+
+    async def test_payment_links_are_texted_to_the_caller(self):
+        texts = []
+        answer = plan(texts=texts)
+        text = receptionist_instructions(answer_brief(answer, JON), answer)
+        self.assertIn('text them a secure payment link (Boiler service deposit)', text)
+        self.assertIn('never ask for, repeat, or note card numbers', text)
+        desk = ReceptionDesk(answer, call_id='c')
+        sent = await desk.handle('send_payment_link', {'link': 'Boiler service deposit'})
+        self.assertTrue(sent['ok'])
+        self.assertEqual(texts, [(JON, 'Newsome Property Services: here is your secure payment '
+                                       'link for Boiler service deposit: '
+                                       'https://buy.stripe.com/test_deposit')])
+        self.assertFalse((await desk.handle('send_payment_link', {'link': 'https://evil'}))['ok'])
+        # Nowhere to text a withheld number.
+        self.assertFalse(can_send_links(plan(caller='anonymous', contact=None, texts=[])))
+
+    def test_the_summary_says_what_was_booked(self):
+        record = finished_call(appointments=[{'action': 'booked', 'type': 'Viewing',
+                                              'start': '2026-10-01T09:00:00-04:00'}])
+        self.assertIn('Booked Viewing, Thursday, October 1 at 9 AM.',
+                      summary_sms(record, validate_profile(PROFILE)))
+
+
+class GoogleCalendarTests(unittest.IsolatedAsyncioTestCase):
+    async def test_requests(self):
+        sent = []
+
+        async def request(method, url, headers, body):
+            sent.append((method, url, headers, body))
+            if url.startswith('https://oauth2.googleapis.com/token'):
+                return 200, {'access_token': 'tok', 'expires_in': 3600}
+            if url.endswith('/freeBusy'):
+                return 200, {'calendars': {'primary': {'busy': [
+                    {'start': '2026-10-01T13:00:00Z', 'end': '2026-10-01T14:00:00Z'}]}}}
+            if method == 'POST':
+                return 200, {'id': 'ev9'}
+            return 200, {'items': [{'id': 'ev9', 'summary': 'Viewing: Jon Doe',
+                                    'start': {'dateTime': '2026-10-01T13:00:00Z'},
+                                    'end': {'dateTime': '2026-10-01T13:30:00Z'}}]}
+        calendar = GoogleCalendar(client_id='id', client_secret='secret', refresh_token='refresh',
+                                  request=request)
+        busy = await calendar.busy(OPEN, OPEN)
+        self.assertEqual(busy[0][0], datetime(2026, 10, 1, 13, 0, tzinfo=timezone.utc))
+        await calendar.book(start=at('2026-10-01T09:00'), end=at('2026-10-01T09:30'),
+                            title='Viewing: Jon Doe', description='d', phone=JON, call_id='c1')
+        method, url, headers, body = sent[-1]
+        self.assertEqual(url, 'https://www.googleapis.com/calendar/v3/calendars/primary/events')
+        self.assertEqual(headers['Authorization'], 'Bearer tok')
+        payload = json.loads(body)
+        self.assertEqual(payload['start'], {'dateTime': '2026-10-01T13:00:00Z'})
+        self.assertEqual(payload['extendedProperties']['private']['answerwellPhone'], JON)
+        mine = await calendar.bookings_for(JON, OPEN)
+        self.assertIn('privateExtendedProperty=answerwellPhone%3D%2B15555550100', sent[-1][1])
+        self.assertEqual(mine[0]['id'], 'ev9')
+        # One token for all of it.
+        self.assertEqual(sum(1 for item in sent if 'oauth2' in item[1]), 1)
+
+
 class AnswerwellGatewayTests(unittest.IsolatedAsyncioTestCase):
     """A call through the gateway: the profile picks the mode, the saved contact names Jon."""
 
@@ -361,6 +548,8 @@ class AnswerwellGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.book.update(JON, {'name': 'Jon Doe', 'relationship': 'landlord'})
         self.h.hooks.contact_book = lambda owner: self.book
         self.texts, self.emails = self.setup_delivery()  # nothing is ever really sent
+        self.calendar = FakeCalendar()
+        self.h.hooks.answerwell_calendar = lambda owner, profile: self.calendar
         app = create_gateway_app(self.h.line, self.h.service, current_url=lambda: PUBLIC)
         self.client = TestClient(TestServer(app))
         await self.client.start_server()
@@ -499,6 +688,32 @@ class AnswerwellGatewayTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, 3)
         done = await self.h.service.wait(record['id'], timeout=5, owner='local')
         self.assertEqual(done['line']['transfer'], {'to': 'Simon Newsome', 'answered': False})
+
+
+    async def test_jon_books_a_viewing_and_gets_the_payment_link(self):
+        record, session = await self.call(JON)
+        ws, live, task = await self.connect(record, session)
+        names = [tool.get('name') for tool in live.config['delegation']['responses']['tools']]
+        for name in ('find_slots', 'book_appointment', 'my_appointments', 'send_payment_link'):
+            self.assertIn(name, names)
+        live.push(tool_call('find_slots', {'type': 'Viewing', 'date': '2026-10-01'}))
+        await until(lambda: live.outputs)
+        found = json.loads(live.outputs[-1][1])
+        self.assertEqual(found['slots'][0]['say'], 'Thursday, October 1 at 9 AM')
+        live.push(tool_call('book_appointment', {'type': 'Viewing', 'start': found['slots'][0]['start'],
+                                                 'name': 'Jon Doe', 'notes': ''}))
+        await until(lambda: len(live.outputs) == 2)
+        self.assertIn('"ok": true', live.outputs[-1][1])
+        live.push(tool_call('send_payment_link', {'link': 'Boiler service deposit'}))
+        await until(lambda: len(live.outputs) == 3)
+        self.assertEqual(self.texts[0]['to'], JON)
+        self.assertIn('https://buy.stripe.com/test_deposit', self.texts[0]['body'])
+        ws.push({'event': 'stop'})
+        await asyncio.wait_for(task, 3)
+        await self.h.service.wait(record['id'], timeout=5, owner='local')
+        await until(lambda: len(self.texts) == 2)
+        self.assertEqual(self.texts[1]['to'], SIMON)
+        self.assertIn('Booked Viewing, Thursday, October 1 at 9 AM.', self.texts[1]['body'])
 
 
 if __name__ == '__main__':

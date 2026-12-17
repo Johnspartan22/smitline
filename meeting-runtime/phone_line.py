@@ -32,9 +32,10 @@ from phone_prompts import (
     voicemail_disclosure,
 )
 from briefing import backend_background, contact_for, voice_input, voice_notes
-from answerwell import (TRANSFER_TOOL_NAME, backend_background_for, opening_cue_for,
-                        reachable_staff, transfer_backend_instructions, transfer_tool,
-                        voice_instructions_for)
+from answerwell import (TRANSFER_TOOL_NAME, backend_background_for, desk_backend_instructions,
+                        desk_tools, opening_cue_for, reachable_staff,
+                        transfer_backend_instructions, transfer_tool, voice_instructions_for)
+from answerwell_desk import TOOL_NAMES as DESK_TOOLS, ReceptionDesk
 from call_requests import (
     MAX_REQUESTS, TELL_MAX_WAIT, TELL_QUIET, ClaimWatch, RequestDesk, appends, pause_cue, told,
     tool_output,
@@ -493,6 +494,9 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
         # An incoming call Answerwell answers (answerwell.plan_call): its mode and business.
         self.plan = plan
         self.transfer_target = None  # the staff member a caller is being put through to
+        # Answerwell's booking and payment tools (answerwell_desk.py), for business calls.
+        self.answer_desk = (ReceptionDesk(plan, call_id=ctx.call_id, event=ctx.event)
+                            if plan is not None else None)
         self.ctx = ctx
         self.brief = ctx.brief
         self.api_key = api_key
@@ -641,11 +645,16 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
             self.brief, model=self.backend_model,
             web_search=env.get('SMITLINE_PHONE_WEB_SEARCH') == '1', inbound=self.inbound,
             background=background, hold=hold)
-        tool = transfer_tool(self.plan) if self.plan is not None else None
-        if tool is not None:
+        if self.plan is not None:
             responses = delegation['responses']
-            responses['tools'].append(tool)
-            responses['instructions'] += '\n\n' + transfer_backend_instructions(self.plan)
+            tool = transfer_tool(self.plan)
+            if tool is not None:
+                responses['tools'].append(tool)
+                responses['instructions'] += '\n\n' + transfer_backend_instructions(self.plan)
+            tools = desk_tools(self.plan)
+            if tools:
+                responses['tools'].extend(tools)
+                responses['instructions'] += '\n\n' + desk_backend_instructions(self.plan)
         return session_config(
             instructions=instructions,
             audio_format=PCMU8,
@@ -997,6 +1006,8 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
                 self._spawn(self._wait_on_hold(call))
             elif call and call['name'] == 'record_do_not_call' and not self.inbound:
                 self._record_do_not_call(call)
+            elif call and call['name'] in DESK_TOOLS and self.answer_desk is not None:
+                self._spawn(self._desk_call(call))
             elif call and call['name'] == TRANSFER_TOOL_NAME and self.plan is not None:
                 self._spawn(self._transfer_to_staff(call))
             elif call and call['name'] == 'end_call':
@@ -1034,6 +1045,14 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
             self.ctx.request(message)
         if self.live is not None:
             self._spawn(self.live.submit_function_output(call['call_id'], tool_output(output)))
+
+    async def _desk_call(self, call):
+        """Answerwell: a booking or payment tool; the backend gets the desk's answer."""
+        output = await self.answer_desk.handle(call['name'], call['arguments'])
+        if self.answer_desk.booked:
+            self.ctx.link(appointments=list(self.answer_desk.booked))
+        if self.live is not None:
+            await self.live.submit_function_output(call['call_id'], tool_output(output))
 
     async def _transfer_to_staff(self, call):
         """Answerwell: put the caller through to someone in the staff directory. Only names the

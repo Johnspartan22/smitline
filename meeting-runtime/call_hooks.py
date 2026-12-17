@@ -330,6 +330,27 @@ class DefaultCallHooks:
             delivery.pop('failed')
         return delivery
 
+    def answerwell_calendar(self, owner, profile):
+        """The calendar Answerwell books in: Google Calendar with the owner's OAuth refresh token
+        (SMITLINE_GOOGLE_CLIENT_ID, SMITLINE_GOOGLE_CLIENT_SECRET, SMITLINE_GOOGLE_REFRESH_TOKEN).
+        None without booking settings or credentials: the receptionist then takes messages."""
+        booking = (profile or {}).get('booking')
+        if not booking:
+            return None
+        env = self.settings(owner)
+        client_id = _usable(env.get('SMITLINE_GOOGLE_CLIENT_ID'))
+        secret = _usable(env.get('SMITLINE_GOOGLE_CLIENT_SECRET'))
+        token = _usable(env.get('SMITLINE_GOOGLE_REFRESH_TOKEN'))
+        if not (client_id and secret and token):
+            return None
+        from booking import GoogleCalendar
+        return GoogleCalendar(client_id=client_id, client_secret=secret, refresh_token=token,
+                              calendar_id=booking['calendarId'])
+
+    async def send_sms(self, owner, to, body):
+        """A text from the owner's number (Answerwell: payment links and summaries)."""
+        await self._send_sms(owner, to, body)
+
     async def _send_sms(self, owner, to, body):
         """A text from the owner's phone number (Twilio or SignalWire)."""
         from twilio_client import client_for

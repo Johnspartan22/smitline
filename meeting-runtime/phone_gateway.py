@@ -164,6 +164,16 @@ def create_gateway_app(line, service, *, current_url, owner=LOCAL_OWNER):
                          owner_phone=settings.get('SMITLINE_OWNER_PHONE'),
                          owner_name=settings.get('SMITLINE_OWNER_NAME'), now=now)
         plan['contact'] = saved_contact(called_owner, caller)
+        plan['clock'] = now_of if callable(now_of) else (lambda: datetime.now(timezone.utc))
+        calendar_of = getattr(service.hooks, 'answerwell_calendar', None)
+        try:
+            plan['calendar'] = calendar_of(called_owner, profile) if calendar_of else None
+        except Exception as error:
+            print(f'Answerwell calendar unavailable: {type(error).__name__}', flush=True)
+            plan['calendar'] = None
+        send_sms = getattr(service.hooks, 'send_sms', None)
+        plan['texter'] = ((lambda to, body: send_sms(called_owner, to, body))
+                          if send_sms is not None else None)
         return plan
 
     def saved_contact(called_owner, caller):
