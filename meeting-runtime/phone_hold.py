@@ -577,7 +577,12 @@ class HoldMixin:
             keep = 1000 // FRAME_MS  # their last second, if they are still talking
             while len(self._frames) > keep:
                 self._frames.popleft()
-            note = owner_left_note(self.brief)
+            target = getattr(self, 'transfer_target', None)
+            if target:
+                from answerwell import transfer_left_note
+                note = transfer_left_note(target)
+            else:
+                note = owner_left_note(self.brief)
         self._note('voice_on', why=why, replay=len(self._frames))
         live = await self._connect_voice(self.config(resume_note=note))
         if live is None:

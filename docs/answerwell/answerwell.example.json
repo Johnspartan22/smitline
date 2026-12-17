@@ -62,6 +62,32 @@
     "Tenants' addresses",
     "Staff mobile numbers"
   ],
+  "staff": [
+    {
+      "name": "Simon Newsome",
+      "role": "owner",
+      "phone": "+15555550111",
+      "handles": "callers who ask for Simon, and his landlord Jon Doe"
+    },
+    {
+      "name": "Ana Ruiz",
+      "role": "on-call engineer",
+      "phone": "+15555550144",
+      "handles": "urgent repairs: no heat, leaks, no power",
+      "duringHoursOnly": false
+    }
+  ],
+  "summaries": {
+    "sms": [
+      "+15555550111"
+    ],
+    "email": [
+      "office@example.com"
+    ],
+    "modes": [
+      "business"
+    ]
+  },
   "casual": {
     "name": "Joe",
     "numbers": [],

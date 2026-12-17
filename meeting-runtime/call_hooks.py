@@ -298,6 +298,83 @@ class DefaultCallHooks:
         from answerwell import load_profile
         return load_profile(self._owner_file(owner, 'answerwell.json'))
 
+    async def deliver_summary(self, owner, call):
+        """Answerwell: text and email a short summary of a finished call to the people the owner's
+        profile names (summaries). None when the call gets no summary."""
+        from answerwell import summary_email, summary_sms, wants_summary
+        try:
+            profile = self.answerwell_profile(owner)
+        except ValueError:
+            return {'sent': False, 'error': 'profile_unreadable'}
+        if not profile or not wants_summary(call, profile):
+            return None
+        summaries = profile['summaries']
+        delivery = {'sms': 0, 'email': 0, 'failed': []}
+        if summaries['sms']:
+            text = summary_sms(call, profile)
+            for number in summaries['sms']:
+                try:
+                    await self._send_sms(owner, number, text)
+                    delivery['sms'] += 1
+                except Exception as error:
+                    delivery['failed'].append({'to': 'sms', 'error': type(error).__name__})
+        if summaries['email']:
+            subject, body = summary_email(call, profile)
+            for address in summaries['email']:
+                try:
+                    await self._send_email(owner, address, subject, body)
+                    delivery['email'] += 1
+                except Exception as error:
+                    delivery['failed'].append({'to': 'email', 'error': type(error).__name__})
+        if not delivery['failed']:
+            delivery.pop('failed')
+        return delivery
+
+    async def _send_sms(self, owner, to, body):
+        """A text from the owner's phone number (Twilio or SignalWire)."""
+        from twilio_client import client_for
+        creds = self.credentials(owner, 'twilio')
+        sender = getattr(self, 'sms_client_factory', None) or client_for
+        await sender(creds).send_message(
+            to=to, from_=creds.get('twilioNumber') or creds['fromNumber'], body=body)
+
+    async def _send_email(self, owner, to, subject, body):
+        """An email through the owner's SMTP server: SMITLINE_SMTP_HOST, SMITLINE_SMTP_PORT (587,
+        STARTTLS; 465 is TLS from the start), SMITLINE_SMTP_USERNAME, SMITLINE_SMTP_PASSWORD and
+        SMITLINE_SMTP_FROM."""
+        import asyncio
+        import smtplib
+        import ssl
+        from email.message import EmailMessage
+        env = self.settings(owner)
+        host = _usable(env.get('SMITLINE_SMTP_HOST'))
+        sender = _usable(env.get('SMITLINE_SMTP_FROM'))
+        if not host or not sender:
+            raise MissingCredentials('Set SMITLINE_SMTP_HOST and SMITLINE_SMTP_FROM to email '
+                                     'call summaries.')
+        port = int(env.get('SMITLINE_SMTP_PORT') or 587)
+        username = _usable(env.get('SMITLINE_SMTP_USERNAME'))
+        password = env.get('SMITLINE_SMTP_PASSWORD') or ''
+        message = EmailMessage()
+        message['From'], message['To'], message['Subject'] = sender, to, subject
+        message.set_content(body)
+        send = getattr(self, 'email_sender', None)
+        if send is not None:
+            return await maybe_await(send(message))
+
+        def deliver():
+            context = ssl.create_default_context()
+            if port == 465:
+                server = smtplib.SMTP_SSL(host, port, context=context, timeout=20)
+            else:
+                server = smtplib.SMTP(host, port, timeout=20)
+                server.starttls(context=context)
+            with server:
+                if username:
+                    server.login(username, password)
+                server.send_message(message)
+        await asyncio.to_thread(deliver)
+
     def do_not_call_list(self, owner):
         from call_policy import DoNotCallList
         if owner not in self._do_not_call_lists:

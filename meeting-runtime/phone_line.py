@@ -32,7 +32,9 @@ from phone_prompts import (
     voicemail_disclosure,
 )
 from briefing import backend_background, contact_for, voice_input, voice_notes
-from answerwell import backend_background_for, opening_cue_for, voice_instructions_for
+from answerwell import (TRANSFER_TOOL_NAME, backend_background_for, opening_cue_for,
+                        reachable_staff, transfer_backend_instructions, transfer_tool,
+                        voice_instructions_for)
 from call_requests import (
     MAX_REQUESTS, TELL_MAX_WAIT, TELL_QUIET, ClaimWatch, RequestDesk, appends, pause_cue, told,
     tool_output,
@@ -490,6 +492,7 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
         self.line = line
         # An incoming call Answerwell answers (answerwell.plan_call): its mode and business.
         self.plan = plan
+        self.transfer_target = None  # the staff member a caller is being put through to
         self.ctx = ctx
         self.brief = ctx.brief
         self.api_key = api_key
@@ -620,6 +623,10 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
             seed = resume_input(seed, self.ctx.transcript, resume_note)
         background = backend_background(profile, contact, session, owner)
         if self.plan is not None:
+            # What the call's summary needs to know (answerwell.summary_facts).
+            self.ctx.link(answerwell=self.plan['mode'], answerwellOpen=self.plan['open'],
+                          answerwellContact={key: contact[key] for key in ('name', 'relationship')
+                                             if (contact or {}).get(key)} or None)
             instructions = voice_instructions_for(
                 self.brief, self.plan, recording=self.recording, contact=contact,
                 has_notes=bool(notes), boundaries=(profile or {}).get('boundaries') or ())
@@ -630,14 +637,20 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
                                               has_notes=bool(notes),
                                               boundaries=(profile or {}).get('boundaries') or (),
                                               calling_owner=self.calling_owner, hold=hold)
+        delegation = delegation_config(
+            self.brief, model=self.backend_model,
+            web_search=env.get('SMITLINE_PHONE_WEB_SEARCH') == '1', inbound=self.inbound,
+            background=background, hold=hold)
+        tool = transfer_tool(self.plan) if self.plan is not None else None
+        if tool is not None:
+            responses = delegation['responses']
+            responses['tools'].append(tool)
+            responses['instructions'] += '\n\n' + transfer_backend_instructions(self.plan)
         return session_config(
             instructions=instructions,
             audio_format=PCMU8,
             voice=self.brief.voice or default_voice(owner_settings(self.ctx, env)),
-            delegation=delegation_config(
-                self.brief, model=self.backend_model,
-                web_search=env.get('SMITLINE_PHONE_WEB_SEARCH') == '1', inbound=self.inbound,
-                background=background, hold=hold),
+            delegation=delegation,
             seed_input=seed,
             model=self.voice_model,
         )
@@ -984,6 +997,8 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
                 self._spawn(self._wait_on_hold(call))
             elif call and call['name'] == 'record_do_not_call' and not self.inbound:
                 self._record_do_not_call(call)
+            elif call and call['name'] == TRANSFER_TOOL_NAME and self.plan is not None:
+                self._spawn(self._transfer_to_staff(call))
             elif call and call['name'] == 'end_call':
                 # Hanging up needs no tool result or further backend turn.
                 reason = call['arguments'].get('reason')
@@ -1019,6 +1034,32 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
             self.ctx.request(message)
         if self.live is not None:
             self._spawn(self.live.submit_function_output(call['call_id'], tool_output(output)))
+
+    async def _transfer_to_staff(self, call):
+        """Answerwell: put the caller through to someone in the staff directory. Only names the
+        directory lists, and only those who take calls now (answerwell.reachable_staff)."""
+        arguments = call['arguments'] or {}
+        name = str(arguments.get('staff') or '').strip()
+        person = next((item for item in reachable_staff(self.plan)
+                       if item['name'].casefold() == name.casefold()), None)
+        if person is None:
+            output = {'ok': False, 'error': f'{name or "That person"} cannot take calls now. '
+                                            'Offer to take a message.'}
+        else:
+            self.transfer_target = dict(person, reason=' '.join(
+                str(arguments.get('reason') or '').split())[:200])
+            self.ctx.link(transfer={'to': person['name'], 'answered': False})
+            self.ctx.event('call.transfer_requested', to=person['name'])
+            try:
+                result = await self.transfer()
+            except Exception as error:
+                self.ctx.event('call.transfer_failed', code=_error_code(error))
+                output = {'ok': False, 'error': f"{person['name']} could not be reached. Offer to "
+                                                'take a message.'}
+            else:
+                output = {'ok': True, **result}
+        if self.live is not None:
+            await self.live.submit_function_output(call['call_id'], tool_output(output))
 
     def _record_do_not_call(self, call):
         """The person asked not to be called again: on the list now, before the goodbye. The call
@@ -1663,7 +1704,7 @@ class PhoneSession(HoldMixin, OwnerLegMixin):
         await self.hangup(reason)
 
     async def transfer(self):
-        if not self.owner_phone:
+        if not self._ring_phone():
             raise NotReady('Set SMITLINE_OWNER_PHONE to transfer calls to your phone.')
         if self._pending_hangup is not None:
             # The goodbye's hang-up is off: wait until it really is, before anything else.

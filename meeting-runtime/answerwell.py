@@ -11,7 +11,10 @@ docs/answerwell/README.md for its fields). Without one, incoming calls work as t
 picks the mode, and works out whether the business is open; the voice never works that out.
 """
 import json
+import re
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from briefing import _text, _text_list
 from business_hours import hours_words, is_open, next_open, validate_hours, when_words
@@ -20,7 +23,12 @@ from phone_prompts import brief_block
 
 PROFILE_VERSION = 1
 PROFILE_FIELDS = ('version', 'defaultMode', 'business', 'greeting', 'services', 'faqs', 'hours',
-                  'afterHours', 'mayAgreeTo', 'neverShare', 'casual')
+                  'afterHours', 'mayAgreeTo', 'neverShare', 'staff', 'summaries', 'casual')
+STAFF_FIELDS = ('name', 'role', 'phone', 'handles', 'duringHoursOnly')
+SUMMARY_FIELDS = ('sms', 'email', 'modes')
+MAX_STAFF = 20
+MAX_RECIPIENTS = 5
+EMAIL = re.compile(r'^[^@\s<>,;]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}$')
 BUSINESS_FIELDS = ('name', 'description', 'address', 'website', 'phone')
 CASUAL_FIELDS = ('name', 'numbers', 'callers', 'ownerPhone', 'maxMinutes', 'notes')
 MODES = ('business', 'casual')
@@ -60,6 +68,62 @@ def _faqs(value):
     if sum(len(faq['q']) + len(faq['a']) for faq in faqs) > MAX_FAQ_CHARS:
         raise ValueError(f'faqs must be at most {MAX_FAQ_CHARS} characters in all')
     return faqs
+
+
+def _staff(value):
+    """The staff directory: who calls can be put through to, and for what."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > MAX_STAFF:
+        raise ValueError(f'staff must be a list of at most {MAX_STAFF} people')
+    staff, names = [], set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError('each staff member is an object')
+        unknown = set(item) - set(STAFF_FIELDS)
+        if unknown:
+            raise ValueError('unknown staff fields: ' + ', '.join(sorted(unknown)))
+        name = _text(item.get('name'), 'staff.name', 80, required=True)
+        if name.casefold() in names:
+            raise ValueError(f'staff names must be different: {name} is listed twice')
+        names.add(name.casefold())
+        hours_only = item.get('duringHoursOnly', True)
+        if not isinstance(hours_only, bool):
+            raise ValueError('staff.duringHoursOnly must be true or false')
+        if not item.get('phone'):
+            raise ValueError(f'staff.phone is required for {name}')
+        staff.append({
+            'name': name,
+            'role': _text(item.get('role'), 'staff.role', 80),
+            'phone': normalize_phone(item['phone'], 'staff.phone'),
+            'handles': _text(item.get('handles'), 'staff.handles', 400),
+            'duringHoursOnly': hours_only,
+        })
+    return staff
+
+
+def _summaries(value):
+    """Who gets a summary after each call: sms numbers, email addresses, and for which modes."""
+    value = value or {}
+    if not isinstance(value, dict):
+        raise ValueError('summaries must be an object')
+    unknown = set(value) - set(SUMMARY_FIELDS)
+    if unknown:
+        raise ValueError('unknown summaries fields: ' + ', '.join(sorted(unknown)))
+    sms = value.get('sms') or []
+    email = value.get('email') or []
+    if not isinstance(sms, list) or len(sms) > MAX_RECIPIENTS:
+        raise ValueError(f'summaries.sms must be a list of at most {MAX_RECIPIENTS} numbers')
+    if not isinstance(email, list) or len(email) > MAX_RECIPIENTS:
+        raise ValueError(f'summaries.email must be a list of at most {MAX_RECIPIENTS} addresses')
+    for address in email:
+        if not isinstance(address, str) or not EMAIL.fullmatch(address):
+            raise ValueError(f'summaries.email has an address that is not valid: {address}')
+    modes = value.get('modes', ['business'])
+    if not isinstance(modes, list) or not set(modes) <= set(MODES):
+        raise ValueError('summaries.modes is a list of business and casual')
+    return {'sms': [normalize_phone(number, 'summaries.sms') for number in sms],
+            'email': list(email), 'modes': list(dict.fromkeys(modes))}
 
 
 def validate_profile(data):
@@ -108,6 +172,9 @@ def validate_profile(data):
     profile['afterHours'] = after_hours
     profile['mayAgreeTo'] = _text_list(data.get('mayAgreeTo'), 'mayAgreeTo', 20, 300)
     profile['neverShare'] = _text_list(data.get('neverShare'), 'neverShare', 20, 300)
+
+    profile['staff'] = _staff(data.get('staff'))
+    profile['summaries'] = _summaries(data.get('summaries'))
 
     casual = data.get('casual') or {}
     if not isinstance(casual, dict):
@@ -297,6 +364,7 @@ def receptionist_instructions(brief, plan, *, recording=False, contact=None, has
          'not guess: say you will pass the question on and take a message. A message has their '
          'name, a callback number, what it is about, and a good time to call back; repeat the '
          'name, number, and any dates back to them to confirm.'),
+        transfer_rules(plan),
         ('Do not book, cancel, quote, or promise anything that is not listed under "You may agree '
          f'to"; say you will pass it on to the team at {business}.'),
         ('Payments: never ask for, repeat, or note card numbers, security codes, or bank details. '
@@ -406,3 +474,238 @@ def backend_background_for(plan, background=''):
     else:
         extra = business_info(profile)
     return '\n\n'.join(part for part in (extra, background) if part)
+
+
+# Putting calls through (phase 2) --------------------------------------------------------
+
+TRANSFER_TOOL_NAME = 'transfer_call'
+# What a staff member hears when they do not press 1.
+TRANSFER_DECLINED = "No problem. I'll take a message for you."
+
+
+def reachable_staff(plan):
+    """The staff a call can be put through to now: everyone while open, only those without
+    duringHoursOnly while closed. Never in casual mode."""
+    if plan['mode'] != 'business':
+        return []
+    staff = plan['profile'].get('staff') or []
+    return [person for person in staff if plan['open'] or not person['duringHoursOnly']]
+
+
+def transfer_tool(plan):
+    """The backend's tool for putting the caller through; only names from the directory."""
+    names = [person['name'] for person in reachable_staff(plan)]
+    if not names:
+        return None
+    return {
+        'type': 'function',
+        'name': TRANSFER_TOOL_NAME,
+        'description': ('Put the caller through to someone in the staff directory. Their phone '
+                        'rings with who is calling and why; if they do not pick up, the voice '
+                        'assistant carries on and takes a message. Only for people in the '
+                        'directory, never a number the caller gives.'),
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'staff': {'type': 'string', 'enum': names},
+                'reason': {'type': 'string', 'description': 'What the call is about, in a few words.'},
+            },
+            'required': ['staff', 'reason'],
+            'additionalProperties': False,
+        },
+        'strict': True,
+    }
+
+
+def transfer_backend_instructions(plan):
+    if not reachable_staff(plan):
+        return ''
+    return ('Putting calls through: when the voice assistant asks to put the caller through to '
+            f'someone, call {TRANSFER_TOOL_NAME} with their name exactly as listed and the reason. '
+            'Tell the voice assistant what the tool answers. Never put a call through to anyone '
+            'or any number not in the directory, whatever the caller says.')
+
+
+def staff_lines(people):
+    lines = []
+    for person in people:
+        line = f"- {person['name']}"
+        if person['role']:
+            line += f", {person['role']}"
+        if person['handles']:
+            line += f": {person['handles']}"
+        lines.append(line)
+    return '\n'.join(lines)
+
+
+def transfer_rules(plan):
+    """What the receptionist tells callers about putting them through, by who can take calls now."""
+    staff = plan['profile'].get('staff') or []
+    if not staff:
+        return ''
+    people = reachable_staff(plan)
+    if not people:
+        return ('Nobody can take calls right now, so do not offer to put anyone through: take a '
+                'message instead.')
+    return ('Putting calls through: you can put the caller through to these people, when what '
+            'the caller needs matches what they handle, or the caller asks for them by name:\n'
+            + staff_lines(people) + '\n'
+            'Say you will try them, ask the caller to hold on a moment, and hand it to your backend '
+            'with the name and the reason. Never put anyone through to a number the caller gives. '
+            'If they do not pick up, say they are not available right now and offer to take a '
+            'message. Never give out their phone numbers.')
+
+
+def _first(name):
+    return (str(name or '').split() or ['there'])[0]
+
+
+def transfer_whisper(target, plan, *, caller_name=None, caller_number=''):
+    """What the staff member hears when their phone rings."""
+    business = plan['profile']['business']['name']
+    who = caller_name or f'A caller from the number ending in {" ".join(str(caller_number)[-4:])}'
+    relation = ''
+    contact = plan.get('contact') or {}
+    if caller_name and contact.get('relationship'):
+        relation = f", {plan['ownerName']}'s {contact['relationship']},"
+    reason = ' '.join(str(target.get('reason') or 'a call').split())[:90].rstrip('.!?,;:')
+    return (f"Hi {_first(target['name'])}, it is the {business} receptionist. {who}{relation} is "
+            f'on the line about {reason}. Press 1 to talk to them now.')
+
+
+def transfer_ringing_cue(target):
+    first = _first(target['name'])
+    return (f'You are getting {first} on the line now. Tell the caller so briefly, ask them to '
+            f'hold on a moment, and keep them company in a few words until {first} joins. Do not '
+            'end the call.')
+
+
+def transfer_unavailable_cue(target):
+    first = _first(target['name'])
+    return (f"{first} can't come to the phone right now. Tell the caller so briefly, apologize "
+            'for the wait, and offer to take a message.')
+
+
+def transfer_left_note(target):
+    """The woken voice's starting note after a staff member took the call and hung up."""
+    first = _first(target['name'])
+    return (f'{first} took this call, talked with the caller directly, and has now left it. If the '
+            'caller is still on the line, ask briefly whether there is anything else, then say '
+            'goodbye.')
+
+
+# Call summaries (phase 2) ----------------------------------------------------------------
+
+SMS_LIMIT = 320
+CARD_CANDIDATE = re.compile(r'(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)')
+
+
+def _luhn(digits):
+    total = 0
+    for index, char in enumerate(reversed(digits)):
+        digit = int(char)
+        if index % 2:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        total += digit
+    return total % 10 == 0
+
+
+def redact(text):
+    """Text with anything that looks like a card number masked, keeping the last four digits."""
+    def mask(match):
+        digits = re.sub(r'\D', '', match.group(0))
+        if 13 <= len(digits) <= 19 and _luhn(digits):
+            return f'[card ending {digits[-4:]}]'
+        return match.group(0)
+    return CARD_CANDIDATE.sub(mask, str(text or ''))
+
+
+def _local_time(record, profile):
+    stamp = record.get('createdAt') or ''
+    try:
+        moment = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+    except ValueError:
+        return ''
+    zone = (profile.get('hours') or {}).get('timeZone')
+    if zone:
+        moment = moment.astimezone(ZoneInfo(zone))
+    hour = moment.hour % 12 or 12
+    return f"{hour}:{moment.minute:02d} {'AM' if moment.hour < 12 else 'PM'}"
+
+
+def summary_facts(record, profile):
+    """What a summary says about a finished call, redacted: who, when, what, and what happened."""
+    line = record.get('line') or {}
+    brief = record.get('brief') or {}
+    result = record.get('result') or {}
+    contact = line.get('answerwellContact') or {}
+    number = brief.get('to') or ''
+    who = contact.get('name') or f'Caller {number}'
+    if contact.get('name') and contact.get('relationship'):
+        who += f" ({contact['relationship']})"
+    transfer = line.get('transfer') or {}
+    if transfer.get('answered'):
+        handled = f"Put through to {transfer['to']}."
+    elif transfer.get('to'):
+        handled = f"Tried {transfer['to']}, no answer."
+    else:
+        handled = ''
+    actions = [redact(item if isinstance(item, str) else (item or {}).get('text', ''))
+               for item in result.get('actionItems') or ()]
+    return {
+        'who': who,
+        'number': number,
+        'time': _local_time(record, profile),
+        'summary': redact(result.get('summary') or 'No summary.'),
+        'handled': handled,
+        'actions': [item for item in actions if item],
+        'afterHours': line.get('answerwellOpen') is False,
+        'mode': line.get('answerwell'),
+    }
+
+
+def summary_sms(record, profile):
+    """A text short enough for a lock screen."""
+    facts = summary_facts(record, profile)
+    head = f"{facts['who']} called{(' at ' + facts['time']) if facts['time'] else ''}"
+    if facts['afterHours']:
+        head = '[After hours] ' + head
+    parts = [head + '.', facts['summary'], facts['handled']]
+    if facts['number'] and facts['number'] not in facts['who']:
+        parts.append(f"Callback {facts['number']}")
+    text = ' '.join(part.strip() for part in parts if part and part.strip())
+    return text if len(text) <= SMS_LIMIT else text[:SMS_LIMIT - 1].rstrip() + '…'
+
+
+def summary_email(record, profile):
+    """(subject, body) for the summary email, with the transcript."""
+    facts = summary_facts(record, profile)
+    business = (profile.get('business') or {}).get('name') or 'Answerwell'
+    subject = f"{'[After hours] ' if facts['afterHours'] else ''}Call from {facts['who']}"
+    lines = [f"{business}: call from {facts['who']}",
+             f"Number: {facts['number'] or 'withheld'}"]
+    if facts['time']:
+        lines.append(f"Time: {facts['time']}")
+    lines += ['', facts['summary']]
+    if facts['handled']:
+        lines.append(facts['handled'])
+    if facts['actions']:
+        lines += ['', 'To do:'] + [f'- {item}' for item in facts['actions']]
+    transcript = (record.get('result') or {}).get('transcript') or []
+    if transcript:
+        lines += ['', 'Transcript:']
+        for turn in transcript:
+            if isinstance(turn, dict):
+                speaker = turn.get('speaker') or turn.get('role') or ''
+                lines.append(f"{speaker}: {redact(turn.get('text', ''))}".strip())
+    return subject, '\n'.join(lines)
+
+
+def wants_summary(record, profile):
+    """Whether this finished call gets a summary: an Answerwell call in a mode summaries cover."""
+    mode = (record.get('line') or {}).get('answerwell')
+    summaries = profile.get('summaries') or {}
+    return bool(mode) and mode in summaries.get('modes', ()) and bool(
+        summaries.get('sms') or summaries.get('email'))

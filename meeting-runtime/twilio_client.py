@@ -186,6 +186,11 @@ class TwilioClient:
                          ('RecordingStatusCallbackEvent', 'completed')]
         return await self._call('POST', 'Calls.json', urlencode(form))
 
+    async def send_message(self, *, to, from_, body):
+        """Send a text message (SMS) from one of the account's numbers."""
+        form = [('To', to), ('From', from_), ('Body', body)]
+        return await self._call('POST', 'Messages.json', urlencode(form))
+
     async def get_call(self, call_sid):
         return await self._call('GET', f'Calls/{call_sid}.json')
 

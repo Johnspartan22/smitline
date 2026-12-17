@@ -3,6 +3,7 @@
 The reference caller is Jon Doe, Simon's landlord, on the fake number +1 555 555 0100: a saved
 contact the receptionist greets by name and knows the relationship of. Nobody is phoned.
 """
+import asyncio
 import json
 import tempfile
 import unittest
@@ -13,17 +14,21 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from answerwell import (ProfileUnreadable, answer_brief, casual_instructions, choose_mode,
                         disclosure_greeting, load_profile, opening_cue_for, plan_call,
-                        receptionist_instructions, validate_profile)
+                        reachable_staff, receptionist_instructions, redact, summary_email,
+                        summary_sms, transfer_tool, transfer_whisper, validate_profile,
+                        wants_summary)
 from business_hours import hours_words, is_open, next_open, validate_hours, when_words
 from contacts import ContactBook
 from phone_gateway import create_gateway_app
-from test_phone import PUBLIC, FakeLive, PhoneHarness, compute_signature, until
+from test_phone import (PUBLIC, FakeLive, FakeTwilioSocket, PhoneHarness, compute_signature,
+                        until)
 
 JON = '+15555550100'
 SIMON = '+15555550111'
 BUSINESS_LINE = '+15005550006'  # the harness's Twilio number
 JOE_LINE = '+15555550122'
 STRANGER = '+15555550133'
+ANA = '+15555550144'
 
 HOURS = {'timeZone': 'America/New_York',
          'weekly': {day: [['09:00', '17:00']] for day in ('mon', 'tue', 'wed', 'thu', 'fri')},
@@ -38,6 +43,11 @@ PROFILE = {
     'faqs': [{'q': 'Is there parking?', 'a': 'Yes, two free spaces behind the office.'}],
     'hours': HOURS,
     'neverShare': ["Tenants' addresses"],
+    'staff': [{'name': 'Simon Newsome', 'role': 'owner', 'phone': SIMON,
+               'handles': 'callers who ask for Simon, and his landlord Jon Doe'},
+              {'name': 'Ana Ruiz', 'role': 'on-call engineer', 'phone': ANA,
+               'handles': 'urgent repairs: no heat, leaks, no power', 'duringHoursOnly': False}],
+    'summaries': {'sms': [SIMON], 'email': ['office@example.com']},
     'casual': {'numbers': [JOE_LINE], 'notes': 'Simon follows football.'},
 }
 
@@ -105,7 +115,12 @@ class BusinessHoursTests(unittest.TestCase):
 
 class ProfileTests(unittest.TestCase):
     def test_profile_fails_closed(self):
-        for bad in (dict(PROFILE, staff=[]),
+        for bad in (dict(PROFILE, payments=[]),
+                    dict(PROFILE, staff=[{'name': 'Simon'}]),  # no phone
+                    dict(PROFILE, staff=[{'name': 'Simon', 'phone': SIMON, 'pager': '1'}]),
+                    dict(PROFILE, staff=[{'name': 'Simon', 'phone': SIMON}, {'name': 'simon', 'phone': JON}]),
+                    dict(PROFILE, summaries={'email': ['not an address']}),
+                    dict(PROFILE, summaries={'fax': ['+15555550111']}),
                     dict(PROFILE, defaultMode='robot'),
                     dict(PROFILE, afterHours='book'),
                     dict(PROFILE, business={'name': 'X', 'ceo': 'Y'}),
@@ -244,6 +259,94 @@ class ContactRelationshipTests(unittest.TestCase):
             book.update(JON, {'role': 'landlord'})
 
 
+def tool_call(name, arguments):
+    return {'type': 'response.event', 'delegation_id': 'd1', 'event': {
+        'type': 'response.output_item.done', 'item': {
+            'type': 'function_call', 'call_id': 'fc1', 'name': name,
+            'arguments': json.dumps(arguments)}}}
+
+
+class TransferTests(unittest.TestCase):
+    def test_who_can_take_calls_when(self):
+        self.assertEqual([p['name'] for p in reachable_staff(plan())], ['Simon Newsome', 'Ana Ruiz'])
+        # After hours only the on-call engineer; Joe never puts anyone through.
+        self.assertEqual([p['name'] for p in reachable_staff(plan(now=CLOSED))], ['Ana Ruiz'])
+        self.assertEqual(reachable_staff(plan(caller=SIMON, contact=None)), [])
+        tool = transfer_tool(plan())
+        self.assertEqual(tool['parameters']['properties']['staff']['enum'],
+                         ['Simon Newsome', 'Ana Ruiz'])
+        self.assertIsNone(transfer_tool(plan(caller=SIMON, contact=None)))
+
+    def test_the_receptionist_knows_who_handles_what_but_not_their_numbers(self):
+        answer = plan()
+        text = receptionist_instructions(answer_brief(answer, JON), answer, contact=JON_CONTACT)
+        self.assertIn('- Simon Newsome, owner: callers who ask for Simon, and his landlord Jon Doe', text)
+        self.assertNotIn(SIMON, text)
+        self.assertNotIn(ANA, text)
+        self.assertIn('Never put anyone through to a number the caller gives.', text)
+        closed = plan(now=CLOSED)
+        text = receptionist_instructions(answer_brief(closed, JON), closed, contact=JON_CONTACT)
+        self.assertNotIn('Simon Newsome, owner', text)
+        self.assertIn('Ana Ruiz, on-call engineer', text)
+
+    def test_simon_hears_who_is_calling_and_why(self):
+        target = {'name': 'Simon Newsome', 'phone': SIMON, 'reason': 'the boiler inspection Thursday.'}
+        self.assertEqual(
+            transfer_whisper(target, plan(), caller_name='Jon Doe', caller_number=JON),
+            "Hi Simon, it is the Newsome Property Services receptionist. Jon Doe, Simon's landlord, "
+            'is on the line about the boiler inspection Thursday. Press 1 to talk to them now.')
+        self.assertIn('A caller from the number ending in 0 1 3 3 is on the line',
+                      transfer_whisper(target, plan(contact=None), caller_number=STRANGER))
+
+
+def finished_call(**line):
+    return {
+        'id': 'call-1', 'owner': 'local', 'createdAt': '2026-09-30T18:05:00Z',
+        'brief': {'to': JON},
+        'line': {'answerwell': 'business', 'answerwellOpen': True,
+                 'answerwellContact': {'name': 'Jon Doe', 'relationship': 'landlord'}, **line},
+        'result': {'summary': 'Jon wants to confirm the boiler inspection on Thursday.',
+                   'actionItems': ['Call Jon back today'],
+                   'transcript': [{'speaker': 'them', 'text': 'My card is 4111 1111 1111 1111.'},
+                                  {'speaker': 'agent', 'text': "I can't take card details."}]},
+    }
+
+
+class SummaryTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = validate_profile(PROFILE)
+
+    def test_the_text_simon_gets(self):
+        record = finished_call(transfer={'to': 'Simon Newsome', 'answered': True})
+        self.assertEqual(summary_sms(record, self.profile),
+                         'Jon Doe (landlord) called at 2:05 PM. Jon wants to confirm the boiler '
+                         'inspection on Thursday. Put through to Simon Newsome. Callback +15555550100')
+        missed = finished_call(transfer={'to': 'Simon Newsome', 'answered': False},
+                               answerwellOpen=False)
+        text = summary_sms(missed, self.profile)
+        self.assertTrue(text.startswith('[After hours] Jon Doe (landlord) called'))
+        self.assertIn('Tried Simon Newsome, no answer.', text)
+        self.assertLessEqual(len(summary_sms(dict(record, result={'summary': 'x' * 900}),
+                                             self.profile)), 320)
+
+    def test_card_numbers_never_reach_a_summary(self):
+        self.assertEqual(redact('card 4111 1111 1111 1111 ok'), 'card [card ending 1111] ok')
+        self.assertEqual(redact('call +15555550100 or 555-555-0100'),
+                         'call +15555550100 or 555-555-0100')  # phone numbers are kept
+        subject, body = summary_email(finished_call(), self.profile)
+        self.assertEqual(subject, 'Call from Jon Doe (landlord)')
+        self.assertNotIn('4111 1111', body)
+        self.assertIn('them: My card is [card ending 1111].', body)
+        self.assertIn('- Call Jon back today', body)
+
+    def test_which_calls_get_one(self):
+        self.assertTrue(wants_summary(finished_call(), self.profile))
+        self.assertFalse(wants_summary(finished_call(answerwell='casual'), self.profile))
+        self.assertFalse(wants_summary({'line': {}}, self.profile))
+        quiet = validate_profile(dict(PROFILE, summaries={}))
+        self.assertFalse(wants_summary(finished_call(), quiet))
+
+
 class AnswerwellGatewayTests(unittest.IsolatedAsyncioTestCase):
     """A call through the gateway: the profile picks the mode, the saved contact names Jon."""
 
@@ -257,6 +360,7 @@ class AnswerwellGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.book = ContactBook()
         self.book.update(JON, {'name': 'Jon Doe', 'relationship': 'landlord'})
         self.h.hooks.contact_book = lambda owner: self.book
+        self.texts, self.emails = self.setup_delivery()  # nothing is ever really sent
         app = create_gateway_app(self.h.line, self.h.service, current_url=lambda: PUBLIC)
         self.client = TestClient(TestServer(app))
         await self.client.start_server()
@@ -308,6 +412,93 @@ class AnswerwellGatewayTests(unittest.IsolatedAsyncioTestCase):
         record, session = await self.call(JON)
         self.assertIsNone(session.plan)
         self.assertIn('take a clear message', record['brief']['objective'])
+
+
+    async def connect(self, record, session):
+        ws = FakeTwilioSocket()
+        self.assertIs(self.h.line.claim(record['id'], session.token), session)
+        task = asyncio.create_task(session.run(ws, {'streamSid': 'MZ1', 'callSid': 'CA9'}))
+        await until(lambda: FakeLive.instances and FakeLive.instances[-1] is session.live)
+        live = session.live
+        live.push({'type': 'session.started', 'session': {}})
+        return ws, live, task
+
+    def setup_delivery(self):
+        texts, emails = [], []
+
+        class Texter:
+            def __init__(self, creds):
+                pass
+
+            async def send_message(self, **kwargs):
+                texts.append(kwargs)
+        self.h.hooks.sms_client_factory = Texter
+        self.h.hooks.email_sender = emails.append
+        self.h.env.update(SMITLINE_SMTP_HOST='smtp.example.com', SMITLINE_SMTP_FROM='aw@example.com')
+        return texts, emails
+
+    async def test_jon_doe_is_put_through_to_simon_and_simon_gets_a_text(self):
+        texts, emails = self.texts, self.emails
+        record, session = await self.call(JON)
+        ws, live, task = await self.connect(record, session)
+        tools = live.config['delegation']['responses']['tools']
+        self.assertIn('transfer_call', [tool.get('name') for tool in tools])
+        live.push(tool_call('transfer_call', {'staff': 'Simon Newsome',
+                                              'reason': 'the boiler inspection Thursday'}))
+        await until(lambda: any(call.get('to') == SIMON for call in self.h.twilio.created))
+        ring = next(call for call in self.h.twilio.created if call.get('to') == SIMON)
+        self.assertIn("Hi Simon, it is the Newsome Property Services receptionist. Jon Doe, "
+                      "Simon's landlord, is on the line about the boiler inspection Thursday.",
+                      ring['twiml'])
+        await until(lambda: live.outputs)
+        self.assertIn('"ringing": true', live.outputs[0][1])
+        await until(lambda: any('getting Simon on the line' in text for _k, text in live.appends))
+        # Simon presses 1 and talks with Jon, then hangs up.
+        self.h.line.owner_answer(record['id'], {'Digits': '1'}, PUBLIC)
+        owner_ws = FakeTwilioSocket()
+        owner_task = asyncio.create_task(session.run_owner_leg(owner_ws, {'streamSid': 'MZ9'}))
+        await until(lambda: session._owner_on_line())
+        owner_ws.push({'event': 'stop'})
+        await asyncio.wait_for(owner_task, 3)
+        await until(lambda: len(FakeLive.instances) == 2)
+        self.assertIn('Simon took this call',
+                      FakeLive.instances[-1].config['input'][-1]['content'][0]['text'])
+        ws.push({'event': 'stop'})
+        await asyncio.wait_for(task, 3)
+        done = await self.h.service.wait(record['id'], timeout=5, owner='local')
+        self.assertEqual(done['line']['transfer'], {'to': 'Simon Newsome', 'answered': True})
+        await until(lambda: texts and emails)
+        self.assertEqual(texts[0]['to'], SIMON)
+        self.assertIn('Jon Doe (landlord) called', texts[0]['body'])
+        self.assertIn('Put through to Simon Newsome.', texts[0]['body'])
+        self.assertIn("I'll take a message for you.", ring['twiml'])
+        self.assertEqual(emails[0]['To'], 'office@example.com')
+        sent = [e['data'] for e in self.h.service.events(record['id']) if e['type'] == 'call.summary_sent']
+        self.assertEqual(sent, [{'sms': 1, 'email': 1}])
+
+    async def test_a_name_outside_the_directory_is_refused(self):
+        record, session = await self.call(JON)
+        ws, live, task = await self.connect(record, session)
+        live.push(tool_call('transfer_call', {'staff': '+15555559999', 'reason': 'x'}))
+        await until(lambda: live.outputs)
+        self.assertIn('cannot take calls now', str(live.outputs[0][1]))
+        self.assertFalse(any(call.get('to') == '+15555559999' for call in self.h.twilio.created))
+        ws.push({'event': 'stop'})
+        await asyncio.wait_for(task, 3)
+
+    async def test_simon_not_answering_means_a_message(self):
+        record, session = await self.call(JON)
+        ws, live, task = await self.connect(record, session)
+        live.push(tool_call('transfer_call', {'staff': 'Simon Newsome', 'reason': 'rent'}))
+        await until(lambda: any(call.get('to') == SIMON for call in self.h.twilio.created))
+        session.on_owner_status({'CallStatus': 'no-answer'})
+        await until(lambda: any("Simon can't come to the phone right now" in text
+                                for _k, text in live.appends))
+        self.assertTrue(any('offer to take a message' in text for _k, text in live.appends))
+        ws.push({'event': 'stop'})
+        await asyncio.wait_for(task, 3)
+        done = await self.h.service.wait(record['id'], timeout=5, owner='local')
+        self.assertEqual(done['line']['transfer'], {'to': 'Simon Newsome', 'answered': False})
 
 
 if __name__ == '__main__':

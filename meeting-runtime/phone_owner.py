@@ -20,6 +20,7 @@ from phone_prompts import (
     OWNER_DECLINED, owner_ringing_cue, owner_unavailable_cue, owner_whisper,
 )
 from twilio_client import gather_twiml, hangup_twiml, say_twiml, stream_twiml
+from answerwell import TRANSFER_DECLINED, transfer_ringing_cue, transfer_unavailable_cue, transfer_whisper
 
 
 # The owner's phone rings this long; the whisper is said twice and waits for a key after it.
@@ -42,6 +43,37 @@ class OwnerLegMixin:
     def _init_owner(self):
         self.owner_leg = None  # {'state': ringing|answering|connected|left|unavailable|done, ...}
         self.owner_token = secrets.token_urlsafe(24)
+
+    # Whose phone rings: the owner's, or on an Answerwell call the staff member the caller is
+    # being put through to (transfer_target: {name, phone, reason}, set by the transfer tool).
+    def _ring_target(self):
+        return getattr(self, 'transfer_target', None)
+
+    def _ring_phone(self):
+        target = self._ring_target()
+        return target['phone'] if target else self.owner_phone
+
+    def _ring_name(self):
+        target = self._ring_target()
+        return target['name'] if target else self.brief.on_behalf_of
+
+    def _ring_whisper(self):
+        target = self._ring_target()
+        if target:
+            return transfer_whisper(target, self.plan, caller_name=self.other_name,
+                                    caller_number=self.brief.to)
+        return owner_whisper(self.brief)
+
+    def _ring_declined(self):
+        return TRANSFER_DECLINED if self._ring_target() else OWNER_DECLINED
+
+    def _ringing_cue(self):
+        target = self._ring_target()
+        return transfer_ringing_cue(target) if target else owner_ringing_cue(self.brief)
+
+    def _unavailable_cue(self):
+        target = self._ring_target()
+        return transfer_unavailable_cue(target) if target else owner_unavailable_cue(self.brief)
 
     def _owner_on_line(self):
         leg = self.owner_leg
@@ -69,18 +101,19 @@ class OwnerLegMixin:
         leg = self.owner_leg
         if leg is not None and leg.get('state') in ('ringing', 'answering', 'connected'):
             return False
-        if not self.owner_phone or self._hanging_up or self.finished.is_set():
+        phone = self._ring_phone()
+        if not phone or self._hanging_up or self.finished.is_set():
             return False
         self.owner_leg = leg = {'state': 'ringing', 'why': why, 'sid': None, 'ws': None,
                                 'streamSid': None, 'connectedAt': None, 'seconds': None,
                                 'talkedSeconds': leg.get('talkedSeconds', 0) if leg else 0}
-        who = self.brief.on_behalf_of
+        who = self._ring_name()
         try:
             base = (await self.line._public_url()).rstrip('/')
             created = await self.twilio.create_call(
-                to=self.owner_phone, from_=self.from_number,
+                to=phone, from_=self.from_number,
                 twiml=gather_twiml(f'{base}/twilio/owner/{self.ctx.call_id}',
-                                   owner_whisper(self.brief), after=OWNER_DECLINED),
+                                   self._ring_whisper(), after=self._ring_declined()),
                 status_callback=f'{base}/twilio/owner-status/{self.ctx.call_id}',
                 timeout=OWNER_RING_SECONDS, time_limit=OWNER_MAX_MINUTES * 60 + 120)
         except Exception as error:
@@ -94,7 +127,7 @@ class OwnerLegMixin:
         self.ctx.event('call.owner_ringing', why=why)
         self._write_note(f"Ringing {who}'s phone.")
         if self.live is not None and not self.asleep:
-            await self.live.append('session.commentary.append', owner_ringing_cue(self.brief))
+            await self.live.append('session.commentary.append', self._ringing_cue())
         self._spawn(self._owner_join_deadline(leg))
         return True
 
@@ -111,7 +144,7 @@ class OwnerLegMixin:
             return hangup_twiml()
         if str(params.get('Digits') or '').strip() != '1':
             self._spawn(self._owner_unavailable('declined'))
-            return say_twiml(OWNER_DECLINED)
+            return say_twiml(self._ring_declined())
         leg['state'] = 'answering'
         stream_url = 'wss://' + base.split('://', 1)[1] + '/twilio/media'
         return stream_twiml(stream_url, {'callId': self.ctx.call_id, 'token': self.owner_token,
@@ -138,10 +171,10 @@ class OwnerLegMixin:
             return
         leg['state'] = 'unavailable'
         self.ctx.event('call.owner_unavailable', reason=why)
-        self._write_note(f"{self.brief.on_behalf_of} couldn't come to the phone.")
+        self._write_note(f"{self._ring_name()} couldn't come to the phone.")
         if (self.live is not None and not self.asleep and not self.finished.is_set()
                 and not self._hanging_up):
-            await self.live.append('session.commentary.append', owner_unavailable_cue(self.brief))
+            await self.live.append('session.commentary.append', self._unavailable_cue())
 
     async def run_owner_leg(self, ws, start):
         """The owner pressed 1: pass the audio between them and the person until one hangs up."""
@@ -152,7 +185,9 @@ class OwnerLegMixin:
             return
         leg.update(state='connected', ws=ws, streamSid=start.get('streamSid'),
                    connectedAt=time.monotonic())
-        who = self.brief.on_behalf_of
+        who = self._ring_name()
+        if self._ring_target():
+            self.ctx.link(transfer={'to': who, 'answered': True})
         if self.holdbook.on_hold:
             self._end_hold('owner')  # they wait in the queue themselves now
         await self._go_to_sleep('owner')

@@ -1747,6 +1747,15 @@ class CallService:
             delivery = {'delivered': False, 'error': type(notify_error).__name__}
         if delivery is not None:
             self._event(call_id, 'call.webhook', **delivery)
+        # Answerwell: a text and email summary to the business (call_hooks.deliver_summary).
+        deliver_summary = getattr(self.hooks, 'deliver_summary', None)
+        if deliver_summary is not None:
+            try:
+                sent = await maybe_await(deliver_summary(record['owner'], record))
+            except Exception as summary_error:
+                sent = {'sent': False, 'error': type(summary_error).__name__}
+            if sent is not None:
+                self._event(call_id, 'call.summary_sent', **sent)
 
     async def _record_usage(self, record):
         """Tell the hooks what a finished call used, with the call's owner."""
